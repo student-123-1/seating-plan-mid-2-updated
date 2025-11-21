@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>PDF to JSON Converter (With Time)</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.min.js"></script>
+    <style>
+        body { font-family: sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; background: #f4f4f9; }
+        .box { background: white; padding: 40px; border-radius: 12px; box-shadow: 0 10px 25px rgba(0,0,0,0.1); text-align: center; width: 400px; }
+        h2 { color: #333; margin-bottom: 10px; }
+        p { color: #666; margin-bottom: 20px; font-size: 0.9rem; }
+        input { margin-bottom: 20px; }
+        .bar-bg { width: 100%; height: 10px; background: #eee; border-radius: 5px; overflow: hidden; display: none; }
+        .bar-fill { height: 100%; width: 0%; background: #2563eb; transition: width 0.2s; }
+        #status { margin-top: 15px; font-size: 0.9rem; color: #444; font-weight: bold; }
+    </style>
+</head>
+<body>
+
+<div class="box">
+    <h2>🛠️ Create data.json (with Time)</h2>
+    <p>Select your Seating Plan PDF. We will extract names, rooms, and <b>time slots</b>.</p>
+
+    <input type="file" id="fileInput" accept="application/pdf" />
+    
+    <div class="bar-bg" id="progressContainer">
+        <div class="bar-fill" id="progressBar"></div>
+    </div>
+    
+    <div id="status">Waiting for file...</div>
+</div>
+
+<script>
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.worker.min.js';
+
+    const fileInput = document.getElementById('fileInput');
+    const status = document.getElementById('status');
+    const progressContainer = document.getElementById('progressContainer');
+    const progressBar = document.getElementById('progressBar');
+
+    fileInput.addEventListener('change', async function(e) {
+        const file = e.target.files[0];
+        if (!file) return;
+
+        status.innerText = "Initializing scanner...";
+        progressContainer.style.display = "block";
+        
+        try {
+            const arrayBuffer = await file.arrayBuffer();
+            const pdf = await pdfjsLib.getDocument(arrayBuffer).promise;
+            
+            let allStudents = [];
+            // Context now includes 'time'
+            let context = { teacher: "Unknown", subject: "Unknown", section: "Unknown", room: "Unknown", time: "Unknown" };
+
+            for (let i = 1; i <= pdf.numPages; i++) {
+                const percent = Math.round((i / pdf.numPages) * 100);
+                progressBar.style.width = percent + "%";
+                status.innerText = `Scanning Page ${i} of ${pdf.numPages}...`;
+                await new Promise(r => setTimeout(r, 0));
+
+                const page = await pdf.getPage(i);
+                const textContent = await page.getTextContent();
+                const items = textContent.items.map(item => item.str.trim()).filter(str => str.length > 0);
+                const fullPageText = items.join(" ");
+
+                // --- 1. EXTRACT METADATA (Room, Time, Section, etc.) ---
+
+                // A. Find Time Slot (Pattern: Wed,05,Nov,25 08:45-09:45)
+                // Regex matches: Day,DD,Mon,YY HH:MM-HH:MM
+                const timeMatch = fullPageText.match(/(\w{3},\d{2},\w{3},\d{2}\s+\d{2}:\d{2}-\d{2}:\d{2})/);
+                if (timeMatch) {
+                    context.time = timeMatch[0];
+                } else {
+                    // Fallback: Try to find just the time range like 08:45-09:45
+                    const rangeMatch = fullPageText.match(/(\d{2}:\d{2}-\d{2}:\d{2})/);
+                    if (rangeMatch) context.time = rangeMatch[0];
+                }
+
+                // B. Find Room
+                const roomMatch = fullPageText.match(/(AB\d+Room\w*\s?\d*|Lab\s?\d+|Auditorium)/i);
+                if (roomMatch) context.room = roomMatch[0];
+
+                // C. Find Section/Teacher/Subject
+                let foundFullHeader = false;
+                for (let k = 0; k < 20 && k < items.length; k++) {
+                    if (/^[A-Z]{2}\d{4}\s*,\s*[A-Z0-9-]+$/.test(items[k])) {
+                        foundFullHeader = true;
+                        const parts = items[k].split(',');
+                        context.section = parts[1].trim(); 
+                        if (items[k+1]) context.teacher = items[k+1];
+                        if (items[k+2]) context.subject = items[k+2];
+                        break;
+                    }
+                }
+                
+                // Continuation Header Logic (If no full header, update section if it changed)
+                if (!foundFullHeader) {
+                    const shortHeaderMatch = fullPageText.match(/'([A-Z]{2}\d{4}\s*,\s*[A-Z0-9-]+)'/);
+                    if (shortHeaderMatch) {
+                        const currentSection = shortHeaderMatch[1].split(',')[1].trim();
+                        if (context.section !== currentSection) context.section = currentSection;
+                    }
+                }
+
+                // --- 2. EXTRACT STUDENTS ---
+                for (let j = 0; j < items.length; j++) {
+                    const item = items[j];
+                    if (/^\d{2}[A-Z]{1}-\d{4}$/.test(item)) {
+                        const rollNo = item;
+                        let name = "Unknown";
+                        for (let k = 1; k <= 6; k++) {
+                            if (j + k >= items.length) break;
+                            const nextItem = items[j + k];
+                            if (/^\d+$/.test(nextItem)) continue; 
+                            if (nextItem.length <= 2) continue;   
+                            if (['Sign', 'Tick only', 'Declaration', 'MS', 'Page', 'Invigilator'].includes(nextItem)) continue;
+                            name = nextItem;
+                            break;
+                        }
+
+                        allStudents.push({
+                            roll: rollNo,
+                            name: name,
+                            room: context.room,
+                            section: context.section,
+                            subject: context.subject,
+                            teacher: context.teacher,
+                            time: context.time // <--- Added Time Here
+                        });
+                    }
+                }
+            }
+
+            status.innerText = `✅ Done! Found ${allStudents.length} students. Downloading...`;
+            downloadJSON(allStudents);
+        } catch (err) {
+            console.error(err);
+            status.innerText = "❌ Error parsing PDF.";
+        }
+    });
+
+    function downloadJSON(data) {
+        const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(data));
+        const downloadAnchor = document.createElement('a');
+        downloadAnchor.setAttribute("href", dataStr);
+        downloadAnchor.setAttribute("download", "data.json");
+        document.body.appendChild(downloadAnchor);
+        downloadAnchor.click();
+        downloadAnchor.remove();
+    }
+</script>
+</body>
+</html>
